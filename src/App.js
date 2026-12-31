@@ -448,15 +448,9 @@ function troppoSimile(meal, altri) {
     return comuni / Math.min(a.size, b.length) >= 0.6;
   });
 }
-// Istruzione per l'AI: cosa non riproporre e quali ingredienti principali lasciare stare.
-function evitaCtx(meals) {
-  const nomi = [...new Set(meals.filter(Boolean).map(m => m.name))].slice(0, 30);
-  const chiavi = [...new Set(meals.filter(Boolean).map(primaryKey).filter(Boolean))].slice(0, 15);
-  if (!nomi.length) return "";
-  return ` STAI RIGENERANDO: le nuove ricette devono essere MOLTO DIVERSE da quelle di prima. NON riproporre questi piatti né loro varianti (stesso piatto con un ingrediente cambiato, stesso formato con la stessa base): ${nomi.join("; ")}.` +
-    (chiavi.length ? ` Come ingrediente principale evita: ${chiavi.join(", ")}.` : "") +
-    " Cambia anche formato e cucina rispetto a quelli elencati.";
-}
+// (evitaCtx non serve piu': chiedere all'AI "fai qualcosa di diverso" non
+// garantiva nulla. La differenza ora si ottiene a monte, scegliendo un video
+// su un tema libero, e si verifica a valle con troppoSimile/primaryKey.)
 
 // Sceglie n piatti dando priorità a quelli con video verificato.
 // level 1-2: la varietà resta un vincolo, un piatto senza video entra pur di
@@ -1133,6 +1127,77 @@ export default function App() {
       : `✨ Piano pronto — ${meals.length} ricette con video. Per gli altri giorni pesca dai preferiti o rigenera.`);
   };
 
+  // ── UNA SOLA RICETTA ──────────────────────────────────────────────────────
+  // Stesso motore della settimana: prima il video, poi la ricetta di QUEL
+  // video, e soprattutto gli stessi controlli. Prima questi due pulsanti
+  // (il 🔄 di un giorno e il ✨ di un giorno vuoto) inventavano il piatto e
+  // poi gli cercavano un video, e si limitavano a CHIEDERE all'AI qualcosa di
+  // diverso senza mai verificarlo: per questo rigenerando un giorno usciva un
+  // piatto troppo simile agli altri.
+  const generaUnaRicetta = async (evita, ingInTavola) => {
+    const prefsStr = activePrefs.length > 0 ? activePrefs.join(", ") : "";
+    let filtro = FILTRO_VUOTO;
+    if (prefsStr) {
+      setLoadingMsg("Leggo le tue preferenze...");
+      filtro = await interpretaPreferenze(prefsStr);
+    }
+    const base = CATEGORIE.filter((_, i) => !filtro.esclusi.includes(i));
+    const mescola = a => [...a].sort(() => Math.random() - 0.5);
+    // Quattro temi invece di otto: serve un piatto solo, e ogni tema costa
+    // una ricerca YouTube.
+    const temi = [...new Set([...mescola(filtro.temiExtra), ...mescola(base.length ? base : CATEGORIE)])].slice(0, 4);
+
+    setLoadingMsg("Cerco su YouTube un video di ricetta...");
+    const nomi = [...new Set(evita.map(m => m.name).filter(Boolean))];
+    const trovati = await scopriVideo(temi, nomi, {
+      ban: filtro.vietate, boost: filtro.cercate, extra: filtro.cercate.join(" ")
+    });
+    if (trovati.length === 0) return null;
+
+    const ordinati = trovati
+      .map(v => ({ v, r: v.score + Math.random() * 7 }))
+      .sort((a, b) => b.r - a.r)
+      .map(x => x.v);
+    // Davanti i video che non girano attorno a un ingrediente gia' in tavola.
+    const liberi = ordinati.filter(v => { const i = ingDaTitolo(v.title); return !i || !ingInTavola.has(i); });
+    const coda = [...liberi, ...ordinati.filter(v => !liberi.includes(v))];
+
+    const radici = filtro.vietate.map(radice).filter(w => w.length >= 4);
+    const viola = (m) => radici.length > 0 &&
+      (normTxt(m.name) + " " + (m.ingredients || []).map(i => normTxt(i.name)).join(" "))
+        .split(" ").map(radice).some(t => radici.some(w => t.startsWith(w)));
+
+    setLoadingMsg("Scrivo la ricetta del video...");
+    // Si prova un candidato alla volta e si ACCETTA solo quello che supera i
+    // controlli. "Troppo simile" non si perdona mai; ripetere l'ingrediente
+    // principale si', ma solo se non e' rimasto nient'altro.
+    let ripiego = null;
+    for (const v of coda.slice(0, 3)) {
+      let m = null;
+      try { m = await ricettaDalVideo(v, prefsStr, buildGustiCtx()); } catch { m = null; }
+      if (!m || viola(m)) continue;
+      if (troppoSimile(m, evita)) continue;
+      const ing = primaryKey(m);
+      if (ing && ingInTavola.has(ing)) { ripiego = ripiego || m; continue; }
+      return m;
+    }
+    return ripiego;
+  };
+
+  // Tutto cio' da cui un singolo giorno deve tenersi alla larga: gli altri
+  // giorni, le riserve, l'altra settimana e le ultime settimane archiviate.
+  const contestoGiorno = (tab, day, tolto) => {
+    const wd = getWD(tab);
+    const altraTab = tab === "current" ? "next" : "current";
+    const altriGiorni = DAYS.filter(d => d !== day).map(d => wd.plan[d]).filter(Boolean);
+    const evita = [
+      tolto, ...altriGiorni, ...(wd.meals || []),
+      ...DAYS.map(d => getWD(altraTab).plan[d]),
+      ...archive.slice(0, 3).flatMap(a => a.meals || [])
+    ].filter(Boolean);
+    return { altriGiorni, evita, ingInTavola: new Set(altriGiorni.map(primaryKey).filter(Boolean)) };
+  };
+
   // ── SWAP ──────────────────────────────────────────────────────────────────
   const swapMeal = async (tab, day) => {
     const wd = getWD(tab);
@@ -1164,11 +1229,14 @@ export default function App() {
 
     setLoading(true); setLoadingMsg("Cerco una ricetta alternativa...");
     try {
-      const prefsStr = activePrefs.length > 0 ? activePrefs.join(", ") : "";
-      const daEvitare = [tolto, ...altriGiorni, ...(wd.meals || [])].filter(Boolean);
-      const parsed = await callClaudeAPI(`Genera UNA ricetta per pranzo.${evitaCtx(daEvitare)}${prefsStr ? " Preferenze: " + prefsStr : ""}${buildGustiCtx()} Rispondi con array JSON di 1 elemento.`);
-      setLoadingMsg("Cerco il video di preparazione...");
-      const meal = (await resolveVideos(assignVisuals([parsed[0]]), 3))[0];
+      const ctx = contestoGiorno(tab, day, tolto);
+      const trovata = await generaUnaRicetta(ctx.evita, ctx.ingInTavola);
+      if (!trovata) {
+        setLoading(false); setLoadingMsg("");
+        notify("Non ho trovato niente di abbastanza diverso dagli altri giorni. Riprova fra poco.");
+        return;
+      }
+      const meal = assignVisuals([trovata])[0];
       const newMeals = [...(wd.meals || []), meal];
       const newPlan = { ...wd.plan, [day]: { ...meal, servings: 1 } };
       const key = weekKey(tab);
@@ -1558,13 +1626,16 @@ export default function App() {
                           )}
                           {!locked && (
                             <button onClick={async () => {
-                              const currentNames = DAYS.map(d => plan[d]?.name).filter(Boolean).join(", ");
                               setLoading(true); setLoadingMsg("Genero una ricetta per " + day + "...");
                               try {
-                                const daEvitare = [...DAYS.map(d => plan[d]), ...(wd.meals || [])].filter(Boolean);
-                                const parsed = await callClaudeAPI("Genera UNA ricetta per pranzo da preparare in anticipo, diversa da: " + (currentNames || "nessuna") + "." + evitaCtx(daEvitare) + (activePrefs.length > 0 ? " Preferenze: " + activePrefs.join(", ") : "") + buildGustiCtx() + " Rispondi con array JSON di 1 elemento.");
-                                setLoadingMsg("Cerco il video di preparazione...");
-                                const meal = (await resolveVideos(assignVisuals([parsed[0]]), 3))[0];
+                                const ctx = contestoGiorno(activeTab, day, null);
+                                const trovata = await generaUnaRicetta(ctx.evita, ctx.ingInTavola);
+                                if (!trovata) {
+                                  setLoading(false); setLoadingMsg("");
+                                  notify("Non ho trovato niente di abbastanza diverso dagli altri giorni. Riprova fra poco.");
+                                  return;
+                                }
+                                const meal = assignVisuals([trovata])[0];
                                 const newMeals = [...(wd.meals || []), meal];
                                 const newPlan = { ...plan, [day]: { ...meal, servings: 1 } };
                                 const key = weekKey(activeTab);
