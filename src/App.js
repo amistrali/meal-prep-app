@@ -355,8 +355,7 @@ const KEY_ING = [
 // scegliere cinque video che girano tutti attorno al pollo solo perche'
 // arrivavano da categorie diverse.
 function ingDaTitolo(titolo) {
-  const hay = " " + normTxt(titolo) + " ";
-  return KEY_ING.find(k => hay.includes(" " + k)) || "";
+  return trovaNelTesto(titolo);
 }
 
 function normTxt(s) {
@@ -402,10 +401,31 @@ function fmtDur(sec) {
   return m > 0 ? `${m}:${String(r).padStart(2, "0")}` : `${r}s`;
 }
 
+// L'ingrediente che CARATTERIZZA il piatto. Cercarlo scorrendo KEY_ING su tutta
+// la lista della spesa non funziona: restituisce la prima voce dell'elenco
+// KEY_ING che compare da qualche parte, cosi' una frittata di zucchine, delle
+// polpette di melanzane e una torta salata ai funghi diventano tutte "uova",
+// perche' l'uovo che lega le polpette conta quanto l'uovo che E' la frittata.
+// Si guarda quindi prima il NOME del piatto, nell'ordine in cui le parole
+// compaiono li' dentro; solo se il nome non dice nulla si scende nella lista
+// degli ingredienti, che l'AI scrive partendo dal principale.
+function trovaNelTesto(testo) {
+  const t = " " + normTxt(testo) + " ";
+  let best = "", pos = Infinity;
+  for (const k of KEY_ING) {
+    const i = t.indexOf(" " + k);
+    if (i >= 0 && i < pos) { pos = i; best = k; }
+  }
+  return best;
+}
 function primaryKey(meal) {
-  const hay = " " + normTxt(meal.name) + " " + (meal.ingredients || []).map(i => normTxt(i.name)).join(" ") + " ";
-  const found = KEY_ING.find(k => hay.includes(" " + k) || hay.includes(k + " "));
-  return found || normTxt((meal.ingredients || [])[0]?.name || "");
+  const dalNome = trovaNelTesto(meal.name);
+  if (dalNome) return dalNome;
+  for (const ing of (meal.ingredients || [])) {
+    const k = trovaNelTesto(ing.name);
+    if (k) return k;
+  }
+  return normTxt((meal.ingredients || [])[0]?.name || "");
 }
 
 // ── VARIETÀ ALLA RIGENERAZIONE ────────────────────────────────────────────
@@ -1037,10 +1057,6 @@ export default function App() {
     pesca({ canale: true, ing: true });
     pesca({});
 
-    setLoadingMsg(`Trovati ${scelti.length} video. Scrivo le ricette (circa un minuto)...`);
-    const esiti = await Promise.allSettled(scelti.map(v => ricettaDalVideo(v, prefsStr, likedCtx)));
-    let meals = esiti.filter(e => e.status === "fulfilled" && e.value).map(e => e.value);
-
     // Rete di sicurezza sulle preferenze: se un ingrediente vietato e' finito
     // comunque nella lista della spesa, il piatto non va in tavola.
     const radici = filtro.vietate.map(radice).filter(w => w.length >= 4);
@@ -1048,19 +1064,47 @@ export default function App() {
       (normTxt(m.name) + " " + (m.ingredients || []).map(i => normTxt(i.name)).join(" "))
         .split(" ").map(radice).some(t => radici.some(w => t.startsWith(w)));
 
-    // Ultima rete: stesso piatto scritto due volte, piatto gia' visto, stesso
-    // ingrediente principale due volte nella stessa settimana.
-    const visti = new Set(), ingFinali = new Set();
-    meals = meals.filter(m => {
-      if (violaPrefs(m)) return false;
-      const k = normTxt(m.name);
-      if (!k || visti.has(k)) return false;
-      if (troppoSimile(m, giaVisti)) return false;
-      const ing = primaryKey(m);
-      if (ing && ingFinali.has(ing)) return false;
-      visti.add(k); if (ing) ingFinali.add(ing);
-      return true;
-    });
+    // Si scarta solo cio' che e' sbagliato: preferenza violata, stesso piatto
+    // due volte, piatto gia' avuto. Ripetere l'ingrediente principale invece
+    // non e' un errore, e' solo meno bello: quei piatti finiscono in fondo e
+    // riempiono un giorno soltanto se non c'e' di meglio. Buttarli, come
+    // faceva prima, lasciava giorni vuoti per un problema di sola varieta'.
+    const filtra = (lista) => {
+      const visti = new Set(), ingVisti = new Set(), primi = [], ripetuti = [];
+      for (const m of lista) {
+        if (!m || !m.name) continue;
+        if (violaPrefs(m)) continue;
+        const k = normTxt(m.name);
+        if (!k || visti.has(k)) continue;
+        if (troppoSimile(m, giaVisti)) continue;
+        visti.add(k);
+        const ing = primaryKey(m);
+        if (ing && ingVisti.has(ing)) { ripetuti.push(m); continue; }
+        if (ing) ingVisti.add(ing);
+        primi.push(m);
+      }
+      return [...primi, ...ripetuti];
+    };
+
+    const scriviRicette = async (video) => {
+      const esiti = await Promise.allSettled(video.map(v => ricettaDalVideo(v, prefsStr, likedCtx)));
+      return esiti.filter(e => e.status === "fulfilled" && e.value).map(e => e.value);
+    };
+
+    setLoadingMsg(`Trovati ${scelti.length} video. Scrivo le ricette (circa un minuto)...`);
+    let meals = filtra(await scriviRicette(scelti));
+
+    // Se qualcosa e' caduto per strada, i giorni scoperti si riempiono con i
+    // video rimasti invece di restare vuoti.
+    let riserve = ordinati.filter(v => !scelti.some(x => x.id === v.id));
+    for (let giro = 0; giro < 2 && meals.length < 5 && riserve.length > 0; giro++) {
+      const quanti = Math.min(riserve.length, 5 - meals.length + 1);
+      const prossimi = riserve.slice(0, quanti);
+      riserve = riserve.slice(quanti);
+      setLoadingMsg(`Mancano ${5 - meals.length} giorni: cerco altre ricette...`);
+      meals = filtra([...meals, ...await scriviRicette(prossimi)]);
+    }
+    meals = meals.slice(0, 5);
 
     if (meals.length === 0) {
       setLoading(false); setLoadingMsg("");
