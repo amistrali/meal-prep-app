@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail } from "firebase/auth";
 import { getFirestore, doc, setDoc, getDoc, onSnapshot } from "firebase/firestore";
@@ -1316,6 +1316,44 @@ export default function App() {
   };
 
   // ── ARCHIVE ───────────────────────────────────────────────────────────────
+  // ── ARCHIVIAZIONE AUTOMATICA ──────────────────────────────────────────────
+  // Un piano non deve sparire perche' non hai fatto niente. Il planner legge
+  // solo due chiavi, quella della settimana corrente e quella successiva:
+  // passata la domenica, la settimana vecchia restava nei dati ma non la
+  // leggeva piu' nessuno, e sembrava svanita. Qui ogni settimana piu' vecchia
+  // di quella corrente, se ha almeno un piatto, finisce da sola in Archivio.
+  // Il ref tiene conto di cosa e' gia' stato spostato in questa sessione: il
+  // listener di Firestore puo' rimandare indietro i dati vecchi per un istante
+  // e senza questo l'avviso si ripeterebbe.
+  const autoArchiviate = useRef(new Set());
+  useEffect(() => {
+    if (!ready) return;
+    const oggi = getWeekKey(0);
+    const scadute = Object.keys(weeks)
+      .filter(k => k < oggi)
+      .filter(k => !autoArchiviate.current.has(k))
+      .filter(k => !archive.some(a => a.weekKey === k))
+      .filter(k => DAYS.some(d => weeks[k]?.plan?.[d]))
+      .sort();
+    if (scadute.length === 0) return;
+
+    scadute.forEach(k => autoArchiviate.current.add(k));
+    const nuove = scadute.map(k => ({
+      weekKey: k, plan: weeks[k].plan, meals: weeks[k].meals || [],
+      likedIds: [], auto: true
+    })).reverse();                    // la piu' recente in cima, come l'archivio
+    const newArchive = [...nuove, ...archive];
+    const newWeeks = { ...weeks };
+    scadute.forEach(k => { delete newWeeks[k]; });
+
+    setArchive(newArchive);
+    setWeeks(newWeeks);
+    persist(newWeeks, newArchive, prefsHistory, activePrefs);
+    notify(scadute.length === 1
+      ? "📦 La settimana scorsa e' andata in Archivio da sola."
+      : `📦 ${scadute.length} settimane passate sono andate in Archivio da sole.`);
+  }, [ready, weeks, archive, persist, prefsHistory, activePrefs]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const archiveWeek = (tab) => {
     const key = weekKey(tab);
     const wd = getWD(tab);
@@ -2051,6 +2089,7 @@ export default function App() {
                     onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-2px)";e.currentTarget.style.boxShadow="0 8px 24px rgba(0,0,0,.1)"}}
                     onMouseLeave={e=>{e.currentTarget.style.transform="none";e.currentTarget.style.boxShadow="0 2px 8px rgba(0,0,0,.04)"}}>
                     <div style={{ fontSize:10, letterSpacing:2, color:"#9A8A72", textTransform:"uppercase", marginBottom:4 }}>{aw.weekKey}</div>
+                    {aw.auto && <div title="Nessun piano viene perso: a settimana finita ci pensa l'app" style={{ display:"inline-block", fontSize:10, color:"#5A8A70", background:"#EAF3EE", border:"1px solid #CFE3D7", borderRadius:20, padding:"1px 8px", marginBottom:5 }}>archiviata da sola</div>}
                     <div style={{ fontSize:13, fontWeight:600, color:"#2C2C2C", marginBottom:6 }}>{DAYS.filter(d=>aw.plan[d]).length} pasti pianificati</div>
                     <div style={{ display:"flex", gap:3, marginBottom:8 }}>{DAYS.map(d=>aw.plan[d]?<span key={d} style={{fontSize:15}}>{aw.plan[d].emoji}</span>:null)}</div>
                     <div style={{ fontSize:11, color:contaPreferitiSettimana(aw)>0?"#C4855A":"#B0A090" }}>{contaPreferitiSettimana(aw)>0?`❤️ ${contaPreferitiSettimana(aw)} preferite`:"Nessuna preferenza"}</div>
